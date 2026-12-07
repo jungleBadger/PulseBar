@@ -9,7 +9,8 @@ unsafe extern "C" {
     fn pulse_run(context: *mut c_void, refresh: extern "C" fn(*mut c_void, bool),
         processes: extern "C" fn(*mut c_void, bool), system_interval: f64,
         temperature_interval: f64, process_interval: f64);
-    fn pulse_update_process_list(titles: *const *const c_char, count: usize, failed: bool);
+    fn pulse_update_process_list(titles: *const *const c_char, detail_counts: *const usize,
+        group_count: usize, failed: bool);
     fn pulse_update(memory: *const c_char, memory_fraction: f64, pressure: *const c_char, cpu: *const c_char,
         history: *const f64, history_count: usize, upload: *const c_char,
         download: *const c_char, interfaces: *const c_char, has_network_rates: bool);
@@ -26,13 +27,14 @@ extern "C" fn refresh_processes(context: *mut c_void, cpu: bool) {
     let state = unsafe { &mut *context.cast::<AppState>() };
     let reading = state.processes.sample(cpu, state.total_memory_bytes);
     let Ok(Some(rows)) = reading else {
-        unsafe { pulse_update_process_list(std::ptr::null(), 0, reading.is_err()); }
+        unsafe { pulse_update_process_list(std::ptr::null(), std::ptr::null(), 0, reading.is_err()); }
         return;
     };
-    let titles: Vec<_> = rows.into_iter()
+    let detail_counts: Vec<_> = rows.iter().map(|row| row.details.len()).collect();
+    let titles: Vec<_> = rows.into_iter().flat_map(|row| std::iter::once(row.title).chain(row.details))
         .map(|s| CString::new(s).expect("NUL-free process title")).collect();
     let pointers: Vec<_> = titles.iter().map(|s| s.as_ptr()).collect();
-    unsafe { pulse_update_process_list(pointers.as_ptr(), pointers.len(), false); }
+    unsafe { pulse_update_process_list(pointers.as_ptr(), detail_counts.as_ptr(), detail_counts.len(), false); }
 }
 
 struct Labels {

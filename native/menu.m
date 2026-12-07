@@ -19,38 +19,49 @@ static void strokeOutline(NSRect rect) {
 }
 
 static NSImage *templateImage(CGFloat width, void (^draw)(void)) {
-    NSImage *image = [NSImage imageWithSize:NSMakeSize(width, 20) flipped:NO
-        drawingHandler:^BOOL(__unused NSRect rect) { draw(); return YES; }];
+    // AppKit can snapshot each status item several times. Draw the small template once at Retina scale.
+    NSSize size = NSMakeSize(width, 20);
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
+        pixelsWide:(NSInteger)width * 2 pixelsHigh:40 bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES
+        isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+    [NSGraphicsContext saveGraphicsState];
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithBitmapImageRep:bitmap];
+    NSAffineTransform *scale = [NSAffineTransform transform];
+    [scale scaleBy:2];
+    [scale concat];
+    draw();
+    [NSGraphicsContext restoreGraphicsState];
+    bitmap.size = size;
+    NSImage *image = [[NSImage alloc] initWithSize:size];
+    [image addRepresentation:bitmap];
     image.template = YES;
     return image;
 }
 
-static NSImage *cpuImage(NSArray<NSNumber *> *history) {
+static NSImage *cpuImage(NSData *heights) {
     return templateImage(70, ^{
         drawText(@"CPU", NSMakeRect(0, 4, 18, 11), [NSFont systemFontOfSize:8 weight:NSFontWeightSemibold],
                  NSTextAlignmentLeft);
         NSRect graph = NSMakeRect(20, 3, 50, 14);
         strokeOutline(graph);
         [NSColor.blackColor setFill];
-        CGFloat x = NSMaxX(graph) - 1 - 2 * (NSInteger)history.count;
-        for (NSNumber *sample in history) {
-            if (isfinite(sample.doubleValue)) {
-                CGFloat height = MAX(1, round(sample.doubleValue * (graph.size.height - 2)));
-                NSRectFill(NSMakeRect(x, NSMinY(graph) + 1, 1.5, height));
-            }
+        CGFloat x = NSMaxX(graph) - 1 - 2 * (NSInteger)heights.length;
+        const uint8_t *bars = heights.bytes;
+        for (NSUInteger i = 0; i < heights.length; i++) {
+            if (bars[i]) NSRectFill(NSMakeRect(x, NSMinY(graph) + 1, 1.5, bars[i]));
             x += 2;
         }
     });
 }
 
-static NSImage *memoryImage(double fraction) {
+static NSImage *memoryImage(NSInteger height) {
     return templateImage(33, ^{
         drawText(@"MEM", NSMakeRect(0, 4, 23, 11), [NSFont systemFontOfSize:8 weight:NSFontWeightSemibold],
                  NSTextAlignmentLeft);
         strokeOutline(NSMakeRect(24, 2, 9, 16));
-        if (isfinite(fraction)) {
+        if (height > 0) {
             [NSColor.blackColor setFill];
-            NSRectFill(NSMakeRect(25, 3, 7, round(14 * fraction)));
+            NSRectFill(NSMakeRect(25, 3, 7, height));
         }
     });
 }
@@ -83,8 +94,13 @@ static NSStatusItem *widget(NSString *autosaveName, NSString *label, NSMenu *men
 }
 
 static void describeButton(NSStatusItem *item, NSString *details) {
+    if ([item.button.toolTip isEqualToString:details]) return;
     item.button.toolTip = details;
     [item.button setAccessibilityValue:details];
+}
+
+static void setTitle(NSMenuItem *item, NSString *title) {
+    if (![item.title isEqualToString:title]) item.title = title;
 }
 
 static NSString *sampleTime(void) {
@@ -104,15 +120,26 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     item.attributedTitle = heading;
 }
 
-@interface PulseProcessMenu : NSMenu
+static void showUpdated(NSMenuItem *heading, NSString *title, NSDate *date) {
+    if (heading.representedObject == date) return;
+    heading.representedObject = date;
+    NSString *time = date ? [NSDateFormatter localizedStringFromDate:date dateStyle:NSDateFormatterShortStyle
+        timeStyle:NSDateFormatterMediumStyle] : nil;
+    setMenuHeading(heading, title, time ? [@"Last updated " stringByAppendingString:time] : nil);
+}
+
+@interface PulseProcessMenu : NSMenu <NSMenuDelegate>
 @property(nonatomic, strong) NSMenuItem *totalRow;
 @property(nonatomic, strong) NSMenuItem *pressureRow;
 @property(nonatomic, strong) NSMenuItem *headingRow;
 @property(nonatomic, copy) NSString *rankingTitle;
 @property(nonatomic, strong) NSMutableArray<NSMenuItem *> *rankRows;
 @property(nonatomic, copy) NSString *lastSampleText;
+@property(nonatomic, weak) NSMenu *openDetails;
+@property(nonatomic, copy) NSArray<NSArray<NSString *> *> *pendingGroups;
+@property(nonatomic, copy) NSString *pendingStatus;
 - (instancetype)initForCPU:(BOOL)cpu;
-- (void)updateTitles:(const char *const *)titles count:(NSUInteger)count failed:(BOOL)failed;
+- (void)updateGroups:(NSArray<NSArray<NSString *> *> *)groups failed:(BOOL)failed;
 @end
 
 @implementation PulseProcessMenu
@@ -123,7 +150,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
         self.totalRow = [self addItemWithTitle:self.title action:nil keyEquivalent:@""];
         if (!cpu) self.pressureRow = [self addItemWithTitle:@"Memory pressure" action:nil keyEquivalent:@""];
         [self addItem:NSMenuItem.separatorItem];
-        self.rankingTitle = cpu ? @"Your top 10 CPU · 100% = one core" : @"Top 10 resident memory · your processes";
+        self.rankingTitle = cpu ? @"Top 10 by CPU · 100% = one core" : @"Top 10 by resident memory";
         self.headingRow = [self addItemWithTitle:self.rankingTitle action:nil keyEquivalent:@""];
         setMenuHeading(self.headingRow, self.rankingTitle, @"Sampling…");
         self.rankRows = [NSMutableArray new];
@@ -132,30 +159,74 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     return self;
 }
 
-- (void)updateTitles:(const char *const *)titles count:(NSUInteger)count failed:(BOOL)failed {
-    if (titles) {
-        while (self.rankRows.count < count) {
+- (void)applyPending {
+    if (self.openDetails || !self.pendingStatus) return;
+    NSArray<NSArray<NSString *> *> *groups = self.pendingGroups;
+    if (groups) {
+        while (self.rankRows.count < groups.count) {
             NSMenuItem *row = [self insertItemWithTitle:@"" action:nil keyEquivalent:@""
                                                 atIndex:[self indexOfItem:self.headingRow] + 1 + self.rankRows.count];
             [self.rankRows addObject:row];
         }
         for (NSUInteger i = 0; i < self.rankRows.count; i++) {
             NSMenuItem *row = self.rankRows[i];
-            if (i < count) row.title = @(titles[i]);
-            row.hidden = i >= count;
+            row.hidden = i >= groups.count;
+            if (row.hidden) { row.representedObject = nil; row.submenu = nil; continue; }
+
+            NSArray<NSString *> *group = groups[i];
+            setTitle(row, group.firstObject);
+            if (group.count == 1) { row.representedObject = nil; row.submenu = nil; continue; }
+            row.representedObject = group;
+            if (!row.submenu) {
+                NSMenu *details = [[NSMenu alloc] initWithTitle:row.title];
+                details.autoenablesItems = NO;
+                details.delegate = self;
+                row.submenu = details;
+            }
         }
+    }
+    setMenuHeading(self.headingRow, self.rankingTitle, self.pendingStatus);
+    self.pendingGroups = nil;
+    self.pendingStatus = nil;
+}
+
+- (void)updateGroups:(NSArray<NSArray<NSString *> *> *)groups failed:(BOOL)failed {
+    if (groups) {
+        self.pendingGroups = groups;
         self.lastSampleText = [@"Last sampled " stringByAppendingString:sampleTime()];
-    }
-    if (failed) {
-        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText
-            ? [@"Refresh unavailable · " stringByAppendingString:self.lastSampleText] : @"Process data unavailable");
-    } else if (!titles) {
-        NSString *status = @"Measuring next interval…";
-        if (self.lastSampleText) status = [NSString stringWithFormat:@"%@ · %@", status, self.lastSampleText];
-        setMenuHeading(self.headingRow, self.rankingTitle, status);
+        self.pendingStatus = self.lastSampleText;
     } else {
-        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText);
+        NSString *status = failed ? @"Refresh unavailable" : @"Measuring next interval…";
+        self.pendingStatus = self.lastSampleText
+            ? [NSString stringWithFormat:@"%@ · %@", status, self.lastSampleText] : status;
     }
+    [self applyPending];
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    NSInteger index = [self indexOfItemWithSubmenu:menu];
+    if (index < 0) return;
+    NSMenuItem *row = [self itemAtIndex:index];
+    NSArray<NSString *> *group = row.representedObject;
+    if (!group) return;
+    row.representedObject = nil;
+    menu.title = row.title;
+    while (menu.numberOfItems > (NSInteger)group.count - 1)
+        [menu removeItemAtIndex:menu.numberOfItems - 1];
+    for (NSUInteger j = 1; j < group.count; j++) {
+        if (j > (NSUInteger)menu.numberOfItems) [menu addItemWithTitle:group[j] action:nil keyEquivalent:@""];
+        else setTitle([menu itemAtIndex:j - 1], group[j]);
+    }
+}
+
+// Keep the group under the pointer stable while a person inspects its PIDs.
+- (void)menuWillOpen:(NSMenu *)menu { self.openDetails = menu; }
+
+- (void)menuDidClose:(NSMenu *)menu {
+    if (menu != self.openDetails) return;
+    self.openDetails = nil;
+    // Let AppKit finish closing the submenu before its parent rows can move.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self applyPending]; });
 }
 @end
 
@@ -178,14 +249,26 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
 @property(nonatomic, copy) NSString *upload;
 @property(nonatomic, copy) NSString *download;
 @property(nonatomic, copy) NSString *temperatureText;
+@property(nonatomic, copy) NSString *renderedTemperature;
+@property(nonatomic, copy) NSString *cpuDetail;
+@property(nonatomic, copy) NSString *memoryDetail;
+@property(nonatomic, copy) NSString *pressureDetail;
+@property(nonatomic, copy) NSString *temperatureDetail;
+@property(nonatomic, copy) NSString *interfaceDetail;
+@property(nonatomic, copy) NSData *cpuHeights;
+@property(nonatomic) NSInteger memoryHeight;
+@property(nonatomic, strong) NSDate *lastNetworkUpdate;
+@property(nonatomic, strong) NSDate *lastTemperatureUpdate;
+@property(nonatomic) BOOL trackingNetwork;
 @property(nonatomic, strong) NSTimer *timer;
-@property(nonatomic, strong) NSTimer *temperatureTimer;
+@property(nonatomic) NSTimeInterval nextTemperatureRead;
 @property(nonatomic, strong) NSTimer *processTimer;
 @property(nonatomic) NSTimeInterval nextProcessRead;
 @property(nonatomic) NSTimeInterval systemInterval;
 @property(nonatomic) NSTimeInterval temperatureInterval;
 @property(nonatomic) NSTimeInterval processInterval;
-- (void)updateNetworkButton;
+- (void)updateNetworkButton:(BOOL)imageChanged;
+- (void)showLatestReadings:(NSMenu *)menu;
 @end
 
 @implementation PulseMenu
@@ -209,6 +292,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if ([defaults objectForKey:positionKey] == nil) [defaults setInteger:0 forKey:positionKey];
     self.networkItem = widget(@"PulseBar", @"PulseBar temperature and network", network);
+    network.delegate = self;
     self.memoryMenu = [[PulseProcessMenu alloc] initForCPU:NO];
     self.memoryMenu.delegate = self;
     self.memoryItem = widget(@"PulseBar.Memory", @"PulseBar memory", self.memoryMenu);
@@ -216,18 +300,12 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     self.cpuMenu.delegate = self;
     self.cpuItem = widget(@"PulseBar.CPU", @"PulseBar CPU", self.cpuMenu);
 
-    self.temperatureText = @"—°C";
-    self.refresh(self.context, true);
-    [self refreshTemperature];
     self.timer = [NSTimer timerWithTimeInterval:self.systemInterval repeats:YES block:^(__unused NSTimer *timer) {
-        self.refresh(self.context, false);
+        [self refreshMeters:NO];
     }];
     self.timer.tolerance = 0.25;
     [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
-    self.temperatureTimer = [NSTimer timerWithTimeInterval:self.temperatureInterval repeats:YES block:^(__unused NSTimer *timer) {
-        [self refreshTemperature];
-    }];
-    [NSRunLoop.mainRunLoop addTimer:self.temperatureTimer forMode:NSRunLoopCommonModes];
+    [self refreshMeters:YES];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(didWake:)
         name:NSWorkspaceDidWakeNotification object:nil];
 }
@@ -245,6 +323,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
+    if (menu == self.networkItem.menu) { self.trackingNetwork = YES; return; }
     if (menu == self.activeProcessMenu) return;
     if (menu != self.cpuMenu && menu != self.memoryMenu) return;
     [self.processTimer invalidate];
@@ -252,7 +331,29 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     [self scheduleProcessRead];
 }
 
+- (void)showLatestReadings:(NSMenu *)menu {
+    if (!self.interfaceDetail) return; // The first overall sample initializes the display strings.
+    if (menu == self.cpuMenu) {
+        setTitle(self.cpuMenu.totalRow, self.cpuDetail);
+    } else if (menu == self.memoryMenu) {
+        setTitle(self.memoryMenu.totalRow, self.memoryDetail);
+        setTitle(self.memoryMenu.pressureRow, self.pressureDetail);
+    } else if (menu == self.networkItem.menu) {
+        setTitle(self.networkTemperatureRow, self.temperatureDetail);
+        setTitle(self.uploadRow, [@"Upload    " stringByAppendingString:self.upload]);
+        setTitle(self.downloadRow, [@"Download    " stringByAppendingString:self.download]);
+        setTitle(self.interfacesRow, self.interfaceDetail);
+        showUpdated(self.networkHeading, @"Network", self.lastNetworkUpdate);
+        showUpdated(self.temperatureHeading, @"Temperature", self.lastTemperatureUpdate);
+    }
+}
+
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    [self showLatestReadings:menu];
+}
+
 - (void)menuDidClose:(NSMenu *)menu {
+    if (menu == self.networkItem.menu) { self.trackingNetwork = NO; return; }
     if (menu != self.activeProcessMenu) return;
     [self.processTimer invalidate];
     self.processTimer = nil;
@@ -262,59 +363,96 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
 - (void)refreshTemperature {
     double celsius = pulse_cpu_die_max();
     NSString *detail = @"CPU die max    Unavailable";
-    self.temperatureText = @"—°C";
+    NSString *text = @"—°C";
     if (isfinite(celsius)) {
-        self.temperatureText = [NSString stringWithFormat:@"%.0f°C", celsius];
+        text = [NSString stringWithFormat:@"%.0f°C", celsius];
         detail = [NSString stringWithFormat:@"CPU die max    %.1f °C", celsius];
-        setMenuHeading(self.temperatureHeading, @"Temperature", [@"Last updated " stringByAppendingString:sampleTime()]);
+        self.lastTemperatureUpdate = NSDate.date;
     }
-    self.networkTemperatureRow.title = detail;
-    [self updateNetworkButton];
+    self.temperatureText = text;
+    self.temperatureDetail = detail;
 }
 
-- (void)updateNetworkButton {
-    self.networkItem.button.image = networkImage(self.temperatureText, self.upload, self.download);
-    describeButton(self.networkItem, [@[self.networkTemperatureRow.title, self.uploadRow.title,
-        self.downloadRow.title, self.interfacesRow.title] componentsJoinedByString:@"\n"]);
+- (void)refreshMeters:(BOOL)reset {
+    // Temperature is due every other overall tick. Read it first so the shared status item draws once.
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (reset || now + self.timer.tolerance >= self.nextTemperatureRead) {
+        [self refreshTemperature];
+        self.nextTemperatureRead = reset ? now + self.temperatureInterval : self.nextTemperatureRead + self.temperatureInterval;
+        if (self.nextTemperatureRead <= now) self.nextTemperatureRead = now + self.temperatureInterval;
+    }
+    self.refresh(self.context, reset);
+}
+
+- (void)updateNetworkButton:(BOOL)imageChanged {
+    if (imageChanged || ![self.temperatureText isEqualToString:self.renderedTemperature]) {
+        self.networkItem.button.image = networkImage(self.temperatureText, self.upload, self.download);
+        self.renderedTemperature = self.temperatureText;
+    }
+    if (self.trackingNetwork) [self showLatestReadings:self.networkItem.menu];
+    describeButton(self.networkItem, [NSString stringWithFormat:@"%@\nUpload    %@\nDownload    %@\n%@",
+        self.temperatureDetail ?: @"CPU die max    Unavailable", self.upload, self.download, self.interfaceDetail]);
 }
 
 - (void)didWake:(NSNotification *)notification {
     (void)notification;
-    self.refresh(self.context, true);
-    [self refreshTemperature];
+    [self refreshMeters:YES];
     self.timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:self.systemInterval];
-    self.temperatureTimer.fireDate = [NSDate dateWithTimeIntervalSinceNow:self.temperatureInterval];
 }
 @end
 
-void pulse_update_process_list(const char *const *titles, uintptr_t count, bool failed) {
+void pulse_update_process_list(const char *const *titles, const uintptr_t *detail_counts,
+                               uintptr_t group_count, bool failed) {
     PulseMenu *view = (PulseMenu *)NSApp.delegate;
-    [view.activeProcessMenu updateTitles:titles count:count failed:failed];
+    if (!titles || !detail_counts) {
+        [view.activeProcessMenu updateGroups:nil failed:failed];
+        return;
+    }
+    NSMutableArray *groups = [NSMutableArray arrayWithCapacity:group_count];
+    for (uintptr_t i = 0; i < group_count; i++) {
+        NSMutableArray *group = [NSMutableArray arrayWithCapacity:detail_counts[i] + 1];
+        for (uintptr_t j = 0; j <= detail_counts[i]; j++) {
+            [group addObject:@(*titles)];
+            titles++;
+        }
+        [groups addObject:group];
+    }
+    [view.activeProcessMenu updateGroups:groups failed:failed];
 }
 
 void pulse_update(const char *memory, double memory_fraction, const char *pressure, const char *cpu,
                   const double *history, uintptr_t history_count,
                   const char *upload, const char *download, const char *interfaces, bool has_network_rates) {
     PulseMenu *view = (PulseMenu *)NSApp.delegate;
-    NSMutableArray *samples = [NSMutableArray arrayWithCapacity:history_count];
-    for (uintptr_t i = 0; i < history_count; i++) [samples addObject:@(history[i])];
-    view.cpuMenu.totalRow.title = [@"CPU (all cores)    " stringByAppendingString:@(cpu)];
-    view.cpuItem.button.image = cpuImage(samples);
-    describeButton(view.cpuItem, view.cpuMenu.totalRow.title);
-    view.memoryMenu.totalRow.title = [@"Memory    " stringByAppendingString:@(memory)];
-    view.memoryMenu.pressureRow.title = [@"Memory pressure    " stringByAppendingString:@(pressure)];
-    view.memoryItem.button.image = memoryImage(memory_fraction);
-    describeButton(view.memoryItem, [@[view.memoryMenu.totalRow.title, view.memoryMenu.pressureRow.title]
-        componentsJoinedByString:@"\n"]);
-    view.upload = @(upload);
-    view.download = @(download);
-    view.uploadRow.title = [@"Upload    " stringByAppendingString:view.upload];
-    view.downloadRow.title = [@"Download    " stringByAppendingString:view.download];
-    view.interfacesRow.title = [@"Interfaces    " stringByAppendingString:@(interfaces)];
-    if (has_network_rates) {
-        setMenuHeading(view.networkHeading, @"Network", [@"Last updated " stringByAppendingString:sampleTime()]);
+    NSMutableData *heights = [NSMutableData dataWithLength:history_count];
+    uint8_t *bars = heights.mutableBytes;
+    for (uintptr_t i = 0; i < history_count; i++)
+        bars[i] = isfinite(history[i]) ? (uint8_t)MAX(1, round(12 * history[i])) : 0;
+    view.cpuDetail = [@"CPU (all cores)    " stringByAppendingString:@(cpu)];
+    if (![heights isEqualToData:view.cpuHeights]) {
+        view.cpuHeights = heights;
+        view.cpuItem.button.image = cpuImage(heights);
     }
-    [view updateNetworkButton];
+    describeButton(view.cpuItem, view.cpuDetail);
+    view.memoryDetail = [@"Memory    " stringByAppendingString:@(memory)];
+    view.pressureDetail = [@"Memory pressure    " stringByAppendingString:@(pressure)];
+    if (view.activeProcessMenu) [view showLatestReadings:view.activeProcessMenu];
+    NSInteger height = isfinite(memory_fraction) ? lround(14 * memory_fraction) : 0;
+    if (!view.memoryItem.button.image || height != view.memoryHeight) {
+        view.memoryHeight = height;
+        view.memoryItem.button.image = memoryImage(height);
+    }
+    describeButton(view.memoryItem, [@[view.memoryDetail, view.pressureDetail]
+        componentsJoinedByString:@"\n"]);
+    NSString *up = @(upload), *down = @(download);
+    BOOL changed = ![up isEqualToString:view.upload] || ![down isEqualToString:view.download];
+    view.upload = up;
+    view.download = down;
+    view.interfaceDetail = [@"Interfaces    " stringByAppendingString:@(interfaces)];
+    if (has_network_rates) {
+        view.lastNetworkUpdate = NSDate.date;
+    }
+    [view updateNetworkButton:changed];
 }
 
 void pulse_run(void *context, void (*refresh)(void *, bool), PulseProcessRefresh processes,

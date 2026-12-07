@@ -4,8 +4,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const SYSTEM_INTERVAL: Duration = Duration::from_secs(2);
-pub const TEMPERATURE_INTERVAL: Duration = Duration::from_secs(5);
+pub const SYSTEM_INTERVAL: Duration = Duration::from_secs(5);
+pub const TEMPERATURE_INTERVAL: Duration = Duration::from_secs(10);
 const HISTORY: usize = 24;
 
 #[repr(C)]

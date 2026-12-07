@@ -4,11 +4,11 @@ A personal macOS monitor with three separate menu bar widgets. Command-drag each
 
 | Widget | Menu bar refresh | What opens on click |
 | --- | --- | --- |
-| CPU graph | Overall CPU usage every 2 seconds | Overall usage and your top 10 processes by CPU |
-| Memory gauge | Memory usage every 2 seconds | Used and total memory, current memory pressure, and your top 10 processes by resident memory |
-| Temperature and network | CPU die temperature every 5 seconds, upload and download rates every 2 seconds | Exact temperature, transfer rates, and counted interfaces. Each section heading shows the time of its last successful reading. |
+| CPU graph | Overall CPU usage every 5 seconds | Overall usage and the top 10 apps or process groups by CPU |
+| Memory gauge | Memory usage every 5 seconds | Used and total memory, current memory pressure, and the top 10 apps or process groups by resident memory |
+| Temperature and network | CPU die temperature every 10 seconds, upload and download rates every 5 seconds | Exact temperature, transfer rates, and counted interfaces. Each section heading shows the time of its last successful reading. |
 
-Menu bar readings update even with all menus closed. Only the open top-10 list refreshes, at most once every 5 seconds across both widgets. Reopening either list shows its cached ranking, with the last sample time in the heading. You can quit PulseBar from any widget.
+Menu bar readings update even with all menus closed. Only the open top-10 list refreshes, at most once every 10 seconds across both widgets. Reopening either list shows its cached ranking, with the last sample time in the heading. You can quit PulseBar from any widget.
 
 ## Supported Macs
 
@@ -37,7 +37,7 @@ The script builds offline, signs the app locally, and writes it to `dist/PulseBa
 ./dist/PulseBar.app/Contents/MacOS/pulsebar --watch
 ```
 
-For a single reading, use `--sample`. CPU usage and network rates need two observations, so the first reading takes two seconds.
+For a single reading, use `--sample`. CPU usage and network rates need two observations, so the first reading takes five seconds.
 
 ## Build a DMG
 
@@ -53,13 +53,13 @@ To install on another M-series Mac, open the DMG, drag **PulseBar** onto **Appli
 
 ## What the numbers mean
 
-- **CPU** is the share of CPU time spent on work across all cores. Each bar represents one sample, with the newest on the right. A full graph covers about 48 seconds.
-- **CPU die max** shows the current maximum CPU die temperature reported by the `TCMz` sensor. It refreshes every five seconds. The menu bar rounds to whole °C, and the menu gives one decimal place. A missing sensor or failed read shows a dash.
+- **CPU** is the share of CPU time spent on work across all cores. Each bar represents one sample, with the newest on the right. A full graph covers about two minutes.
+- **CPU die max** shows the current maximum CPU die temperature reported by the `TCMz` sensor. It refreshes every ten seconds. The menu bar rounds to whole °C, and the menu gives one decimal place. A missing sensor or failed read shows a dash.
 - **Memory** estimates physical memory in use from anonymous pages minus purgeable pages, plus wired pages and the physical space occupied by compressed memory. The menu shows used and total GiB. The gauge shows their ratio.
-- **Memory pressure** updates every two seconds in the Memory menu and its tooltip. At 80% usage, **Normal** means macOS is handling the current workload. **Warning** means memory is getting tight, and **Critical** means the system is under severe memory pressure. If macOS cannot provide a recognized level, PulseBar shows **Unavailable**.
-- **Your processes** lists up to ten processes from your account in the CPU and Memory menus. Each row shows the process ID. When macOS truncates a name, PulseBar uses the full executable name if it can verify a match.
-- **Process CPU** uses 100% for one fully busy core. If two samples have no comparable process readings, the menu keeps the last ranking and its timestamp while it measures a fresh interval. It reports “No measurable CPU activity” when comparable processes used zero CPU time.
-- **Process memory** ranks by resident size and shows each process’s share of the Mac’s total physical RAM. Shared pages can count toward more than one process.
+- **Memory pressure** updates every five seconds in the Memory menu and its tooltip. At 80% usage, **Normal** means macOS is handling the current workload. **Warning** means memory is getting tight, and **Critical** means the system is under severe memory pressure. If macOS cannot provide a recognized level, PulseBar shows **Unavailable**.
+- **Grouped rankings** add up your account’s processes before choosing the top ten. Helpers inside the same app bundle and child processes with an identifiable app parent contribute to the app’s total. Other processes with the same reported executable name share a row. Open a group’s submenu to see each member’s name, PID, and usage, highest first. The list stays in place while you inspect it and shows the latest sample when you leave the submenu.
+- **Process CPU** uses 100% for one fully busy core. Each group includes processes measured in both samples, so a newly launched helper can appear in Memory one interval before it appears in CPU. If two samples have no comparable process readings, the menu keeps the last ranking and its timestamp while it measures a fresh interval. It reports “No measurable CPU activity” when comparable processes used zero CPU time.
+- **Process memory** sums resident sizes and shows each group’s share of physical RAM. Shared pages can count toward multiple members, so a group total can include the same memory more than once.
 - **Upload and download** measure changes in the Mac's local 64-bit byte counters on enabled Ethernet-family `en*` interfaces, including Wi-Fi. Rates use decimal KB/s and MB/s. Loopback and VPN tunnel interfaces are excluded to avoid counting the same transfer twice. A dash means the value is unavailable or the first sample is still warming up.
 
 PulseBar keeps its short history and cached rankings in memory until it quits. It runs as a regular user with App Sandbox enabled and both network permissions off. Its hardware exception permits opening `AppleSMCClient`. The temperature reader only queries the type and value of `TCMz`. There are no ads, analytics, update checks, or background helpers.
