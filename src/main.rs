@@ -1,0 +1,99 @@
+mod metrics;
+
+use metrics::{INTERVAL, TEMPERATURE_INTERVAL, Reading, Sampler, cpu_die_max, format_rate};
+use std::{env, ffi::{CString, c_char, c_void}, process::ExitCode, thread, time::Instant};
+
+unsafe extern "C" {
+    fn pulse_run(context: *mut c_void, refresh: extern "C" fn(*mut c_void, bool), temperature_interval: f64);
+    fn pulse_update(memory: *const c_char, memory_fraction: f64, cpu: *const c_char,
+        history: *const f64, history_count: usize, upload: *const c_char,
+        download: *const c_char, interfaces: *const c_char);
+}
+
+struct Labels {
+    memory: String,
+    cpu: String,
+    up: String,
+    down: String,
+    interfaces: String,
+}
+
+impl From<&Reading> for Labels {
+    fn from(reading: &Reading) -> Self {
+        let missing = || "—".to_string();
+        Self {
+            memory: reading.memory.map(|m| m.description()).unwrap_or_else(missing),
+            cpu: reading.cpu.map(|c| format!("{:.0}%", c * 100.0)).unwrap_or_else(missing),
+            up: reading.rates.as_ref().map(|r| format_rate(r.up)).unwrap_or_else(missing),
+            down: reading.rates.as_ref().map(|r| format_rate(r.down)).unwrap_or_else(missing),
+            interfaces: reading.interfaces.clone().unwrap_or_else(|| "Unavailable".into()),
+        }
+    }
+}
+
+extern "C" fn refresh(context: *mut c_void, reset: bool) {
+    // AppKit invokes this callback only on the main thread, inside pulse_run.
+    let sampler = unsafe { &mut *context.cast::<Sampler>() };
+    if reset { *sampler = Sampler::default(); }
+    let reading = sampler.sample();
+    let fraction = reading.memory.map(|m| m.fraction()).unwrap_or(f64::NAN);
+    let labels = Labels::from(&reading);
+    let [memory, cpu, up, down, interfaces] =
+        [labels.memory, labels.cpu, labels.up, labels.down, labels.interfaces]
+        .map(|s| CString::new(s).expect("display text is NUL-free"));
+    let history: Vec<_> = sampler.history.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+    unsafe { pulse_update(memory.as_ptr(), fraction, cpu.as_ptr(),
+        history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr()); }
+}
+
+fn terminal(watch: bool) -> ExitCode {
+    let mut sampler = Sampler::default();
+    sampler.sample(); // CPU usage and byte rates need two observations.
+    let mut temperature = cpu_die_max();
+    let start = Instant::now();
+    let mut next_sample = start + INTERVAL;
+    let mut next_temperature = start + TEMPERATURE_INTERVAL;
+    loop {
+        let deadline = next_sample.min(next_temperature);
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        if now >= next_temperature {
+            temperature = cpu_die_max();
+            next_temperature = now + TEMPERATURE_INTERVAL;
+        }
+        if now < next_sample {
+            continue;
+        }
+        next_sample = now + INTERVAL;
+        let reading = sampler.sample();
+        let l = Labels::from(&reading);
+        let die = temperature.map(|c| format!("{c:.1} °C")).unwrap_or_else(|| "—".into());
+        println!("Memory {}  |  CPU {}  |  ↑ {}  ↓ {}  ({})  |  CPU die max {die}",
+            l.memory, l.cpu, l.up, l.down, l.interfaces);
+        if !watch {
+            return if reading.memory.is_some() && reading.cpu.is_some() && reading.rates.is_some()
+                { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => {
+            let mut sampler = Sampler::default();
+            unsafe { pulse_run((&raw mut sampler).cast(), refresh, TEMPERATURE_INTERVAL.as_secs_f64()); }
+            ExitCode::SUCCESS
+        }
+        [arg] if arg == "--sample" => terminal(false),
+        [arg] if arg == "--watch" => terminal(true),
+        [arg] if arg == "--help" => {
+            println!("pulsebar [--sample | --watch]\nWith no options, show the macOS menu bar monitor.");
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("Usage: pulsebar [--sample | --watch]");
+            ExitCode::FAILURE
+        }
+    }
+}
