@@ -106,6 +106,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
 
 @interface PulseProcessMenu : NSMenu
 @property(nonatomic, strong) NSMenuItem *totalRow;
+@property(nonatomic, strong) NSMenuItem *pressureRow;
 @property(nonatomic, strong) NSMenuItem *headingRow;
 @property(nonatomic, copy) NSString *rankingTitle;
 @property(nonatomic, strong) NSMutableArray<NSMenuItem *> *rankRows;
@@ -120,6 +121,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     if (self) {
         self.autoenablesItems = NO;
         self.totalRow = [self addItemWithTitle:self.title action:nil keyEquivalent:@""];
+        if (!cpu) self.pressureRow = [self addItemWithTitle:@"Memory pressure" action:nil keyEquivalent:@""];
         [self addItem:NSMenuItem.separatorItem];
         self.rankingTitle = cpu ? @"Top 10 CPU · your processes" : @"Top 10 resident memory · your processes";
         self.headingRow = [self addItemWithTitle:self.rankingTitle action:nil keyEquivalent:@""];
@@ -286,7 +288,7 @@ void pulse_update_process_list(const char *const *titles, uintptr_t count, bool 
     [view.activeProcessMenu updateTitles:titles count:count failed:failed];
 }
 
-void pulse_update(const char *memory, double memory_fraction, const char *cpu,
+void pulse_update(const char *memory, double memory_fraction, const char *pressure, const char *cpu,
                   const double *history, uintptr_t history_count,
                   const char *upload, const char *download, const char *interfaces, bool has_network_rates) {
     PulseMenu *view = (PulseMenu *)NSApp.delegate;
@@ -296,8 +298,10 @@ void pulse_update(const char *memory, double memory_fraction, const char *cpu,
     view.cpuItem.button.image = cpuImage(samples);
     describeButton(view.cpuItem, view.cpuMenu.totalRow.title);
     view.memoryMenu.totalRow.title = [@"Memory    " stringByAppendingString:@(memory)];
+    view.memoryMenu.pressureRow.title = [@"Memory pressure    " stringByAppendingString:@(pressure)];
     view.memoryItem.button.image = memoryImage(memory_fraction);
-    describeButton(view.memoryItem, view.memoryMenu.totalRow.title);
+    describeButton(view.memoryItem, [@[view.memoryMenu.totalRow.title, view.memoryMenu.pressureRow.title]
+        componentsJoinedByString:@"\n"]);
     view.upload = @(upload);
     view.download = @(download);
     view.uploadRow.title = [@"Upload    " stringByAppendingString:view.upload];

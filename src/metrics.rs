@@ -22,18 +22,18 @@ struct MemoryCounters {
 #[derive(Clone, Copy)]
 pub struct Memory {
     used: u64,
-    total: u64,
+    pub total_bytes: u64,
 }
 
 impl Memory {
     pub fn fraction(self) -> f64 {
-        self.used as f64 / self.total as f64
+        self.used as f64 / self.total_bytes as f64
     }
 
     pub fn description(self) -> String {
         let gib = (1u64 << 30) as f64;
         format!("{:.1} of {:.1} GiB ({:.0}%)",
-            self.used as f64 / gib, self.total as f64 / gib, self.fraction() * 100.0)
+            self.used as f64 / gib, self.total_bytes as f64 / gib, self.fraction() * 100.0)
     }
 }
 
@@ -41,6 +41,7 @@ type Interfaces = BTreeMap<String, (u64, u64)>;
 
 unsafe extern "C" {
     fn pulse_memory(out: *mut MemoryCounters) -> bool;
+    fn pulse_memory_pressure() -> u32;
     fn pulse_cpu(ticks: *mut u32) -> bool;
     fn pulse_cpu_die_max() -> f64;
     fn pulse_network(context: *mut c_void,
@@ -67,12 +68,22 @@ fn read_memory() -> Option<Memory> {
     }
     let app_pages = raw.anonymous_pages.saturating_sub(raw.purgeable_pages);
     let used = (app_pages + raw.wired_pages + raw.compressor_pages) * raw.page_bytes;
-    Some(Memory { used: used.min(raw.total_bytes), total: raw.total_bytes })
+    Some(Memory { used: used.min(raw.total_bytes), total_bytes: raw.total_bytes })
 }
 
 fn read_cpu() -> Option<[u32; 4]> {
     let mut ticks = [0; 4];
     unsafe { pulse_cpu(ticks.as_mut_ptr()) }.then_some(ticks)
+}
+
+fn pressure_label(level: u32) -> &'static str {
+    // macOS returns DISPATCH_MEMORYPRESSURE_NORMAL, WARN, or CRITICAL.
+    match level {
+        1 => "Normal",
+        2 => "Warning",
+        4 => "Critical",
+        _ => "Unavailable",
+    }
 }
 
 fn read_interfaces() -> Option<Interfaces> {
@@ -138,6 +149,7 @@ pub struct Sampler {
 
 pub struct Reading {
     pub memory: Option<Memory>,
+    pub pressure: &'static str,
     pub cpu: Option<f64>,
     pub rates: Option<Rates>,
     pub interfaces: Option<String>,
@@ -167,13 +179,20 @@ impl Sampler {
         });
         self.last_cpu = cpu_ticks;
         self.last_interfaces = interfaces;
-        Reading { memory: read_memory(), cpu, rates, interfaces: names }
+        Reading { memory: read_memory(), pressure: pressure_label(unsafe { pulse_memory_pressure() }),
+            cpu, rates, interfaces: names }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_labels_handle_dispatch_levels_and_failed_reads() {
+        assert_eq!([1, 2, 4, 0, 3, 8].map(pressure_label),
+            ["Normal", "Warning", "Critical", "Unavailable", "Unavailable", "Unavailable"]);
+    }
 
     #[test]
     fn cpu_ticks_can_wrap() {

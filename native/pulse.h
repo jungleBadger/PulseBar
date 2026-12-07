@@ -8,6 +8,8 @@ typedef struct {
 } PulseMemory;
 
 bool pulse_memory(PulseMemory *out);
+// A DISPATCH_MEMORYPRESSURE_* level, or zero on failure.
+uint32_t pulse_memory_pressure(void);
 // user, system, nice, idle (in that order)
 bool pulse_cpu(uint32_t ticks[4]);
 // Degrees Celsius, or NaN if the CPU die maximum sensor is unavailable.
@@ -20,7 +22,7 @@ typedef void (*PulseProcess)(void *context, int32_t pid, uint64_t start_us, cons
 bool pulse_processes(void *context, PulseProcess visit);
 
 // Strings passed to the view are formatted by Rust and copied during this call.
-void pulse_update(const char *memory, double memory_fraction, const char *cpu,
+void pulse_update(const char *memory, double memory_fraction, const char *pressure, const char *cpu,
                   const double *history, uintptr_t history_count,
                   const char *upload, const char *download, const char *interfaces, bool has_network_rates);
 // A null list preserves the cached ranking during CPU warmup or a failed read.

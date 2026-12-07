@@ -10,7 +10,7 @@ unsafe extern "C" {
         processes: extern "C" fn(*mut c_void, bool), system_interval: f64,
         temperature_interval: f64, process_interval: f64);
     fn pulse_update_process_list(titles: *const *const c_char, count: usize, failed: bool);
-    fn pulse_update(memory: *const c_char, memory_fraction: f64, cpu: *const c_char,
+    fn pulse_update(memory: *const c_char, memory_fraction: f64, pressure: *const c_char, cpu: *const c_char,
         history: *const f64, history_count: usize, upload: *const c_char,
         download: *const c_char, interfaces: *const c_char, has_network_rates: bool);
 }
@@ -19,11 +19,12 @@ unsafe extern "C" {
 struct AppState {
     system: Sampler,
     processes: ProcessSampler,
+    total_memory_bytes: Option<u64>,
 }
 
 extern "C" fn refresh_processes(context: *mut c_void, cpu: bool) {
-    let sampler = unsafe { &mut (*context.cast::<AppState>()).processes };
-    let reading = sampler.sample(cpu);
+    let state = unsafe { &mut *context.cast::<AppState>() };
+    let reading = state.processes.sample(cpu, state.total_memory_bytes);
     let Ok(Some(rows)) = reading else {
         unsafe { pulse_update_process_list(std::ptr::null(), 0, reading.is_err()); }
         return;
@@ -61,13 +62,17 @@ extern "C" fn refresh(context: *mut c_void, reset: bool) {
     if reset { *state = AppState::default(); } // On wake, take a new CPU baseline.
     let sampler = &mut state.system;
     let reading = sampler.sample();
+    if let Some(memory) = reading.memory {
+        state.total_memory_bytes = Some(memory.total_bytes);
+    }
     let fraction = reading.memory.map(|m| m.fraction()).unwrap_or(f64::NAN);
     let labels = Labels::from(&reading);
+    let pressure = CString::new(reading.pressure).expect("NUL-free pressure label");
     let [memory, cpu, up, down, interfaces] =
         [labels.memory, labels.cpu, labels.up, labels.down, labels.interfaces]
         .map(|s| CString::new(s).expect("display text is NUL-free"));
     let history: Vec<_> = sampler.history.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
-    unsafe { pulse_update(memory.as_ptr(), fraction, cpu.as_ptr(),
+    unsafe { pulse_update(memory.as_ptr(), fraction, pressure.as_ptr(), cpu.as_ptr(),
         history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr(), reading.rates.is_some()); }
 }
 
@@ -90,8 +95,8 @@ fn terminal(watch: bool) -> ExitCode {
         let reading = sampler.sample();
         let l = Labels::from(&reading);
         let die = temperature.map(|c| format!("{c:.1} °C")).unwrap_or_else(|| "—".into());
-        println!("Memory {}  |  CPU {}  |  ↑ {}  ↓ {}  ({})  |  CPU die max {die}",
-            l.memory, l.cpu, l.up, l.down, l.interfaces);
+        println!("Memory {}  |  Memory pressure {}  |  CPU {}  |  ↑ {}  ↓ {}  ({})  |  CPU die max {die}",
+            l.memory, reading.pressure, l.cpu, l.up, l.down, l.interfaces);
         if !watch {
             return if reading.memory.is_some() && reading.cpu.is_some() && reading.rates.is_some()
                 { ExitCode::SUCCESS } else { ExitCode::FAILURE };

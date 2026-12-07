@@ -47,12 +47,21 @@ fn row(pid: i32, process: &Process, value: String) -> String {
     format!("{name} ({pid})    {value}")
 }
 
-fn top_memory(current: &Snapshot) -> Vec<String> {
+fn top_memory(current: &Snapshot, total_memory_bytes: Option<u64>) -> Vec<String> {
+    let capacity = total_memory_bytes.filter(|&bytes| bytes > 0);
     let mut by_memory: Vec<_> = current.iter().collect();
     by_memory.sort_by_key(|&(pid, p)| (std::cmp::Reverse(p.resident_bytes), *pid));
     let mut memory: Vec<_> = by_memory.into_iter().take(LIMIT).map(|(&pid, p)| {
         let mib = p.resident_bytes as f64 / 1048576.0;
-        let size = if mib >= 1024.0 { format!("{:.2} GiB", mib / 1024.0) } else { format!("{mib:.1} MiB") };
+        let mut size = if mib >= 1024.0 { format!("{:.2} GiB", mib / 1024.0) } else { format!("{mib:.1} MiB") };
+        if let Some(total) = capacity {
+            let percent = 100.0 * p.resident_bytes as f64 / total as f64;
+            if percent > 0.0 && percent < 0.1 {
+                size.push_str(" (<0.1% of RAM)");
+            } else {
+                size.push_str(&format!(" ({percent:.1}% of RAM)"));
+            }
+        }
         row(pid, p, size)
     }).collect();
     if memory.is_empty() {
@@ -81,14 +90,14 @@ pub struct ProcessSampler {
 
 impl ProcessSampler {
     // Ok(None) means a fresh CPU interval has started. Keep displaying the last ranking.
-    pub fn sample(&mut self, cpu: bool) -> Result<Option<Vec<String>>, ()> {
+    pub fn sample(&mut self, cpu: bool, total_memory_bytes: Option<u64>) -> Result<Option<Vec<String>>, ()> {
         let mut current = Snapshot::new();
         let now = Instant::now();
         if !unsafe { pulse_processes((&raw mut current).cast(), collect) } {
             if cpu { self.previous = None; }
             return Err(());
         }
-        if !cpu { return Ok(Some(top_memory(&current))); }
+        if !cpu { return Ok(Some(top_memory(&current, total_memory_bytes))); }
         Ok(self.cpu_interval(now, current))
     }
 
@@ -114,16 +123,29 @@ mod tests {
     #[test]
     fn immediate_memory_and_interval_cpu_have_independent_rankings() {
         let before: Snapshot = (1..=12).map(|p| (p, sample(p, 20, 100))).collect();
-        let memory = top_memory(&before);
+        let memory = top_memory(&before, Some(100 << 20));
         assert_eq!(memory.len(), 10);
-        assert_eq!(memory[0], "P12 (12)    12.0 MiB");
-        assert_eq!(memory[9], "P3 (3)    3.0 MiB");
+        assert_eq!(memory[0], "P12 (12)    12.0 MiB (12.0% of RAM)");
+        assert_eq!(memory[9], "P3 (3)    3.0 MiB (3.0% of RAM)");
 
         let after = (1..=12).map(|p| (p, sample(p, 20 + (13 - p) as u64 * 10, 150))).collect();
         let cpu = top_cpu(&after, &before);
         assert_eq!(cpu.len(), 10);
         assert_eq!(cpu[0], "P1 (1)    240.0%");
         assert_eq!(cpu[9], "P10 (10)    60.0%");
+    }
+
+    #[test]
+    fn memory_shares_use_unrounded_bytes_and_handle_missing_capacity() {
+        let mut large = sample(1, 0, 0);
+        large.resident_bytes = 1050 << 20;
+        let processes = [(1, large), (2, sample(2, 0, 0))].into_iter().collect();
+        let rows = top_memory(&processes, Some(36 << 30));
+        assert_eq!(rows[0], "P1 (1)    1.03 GiB (2.8% of RAM)");
+        assert_eq!(rows[1], "P2 (2)    2.0 MiB (<0.1% of RAM)");
+        for capacity in [None, Some(0)] {
+            assert_eq!(top_memory(&processes, capacity)[0], "P1 (1)    1.03 GiB");
+        }
     }
 
     #[test]

@@ -24,6 +24,15 @@ bool pulse_memory(PulseMemory *out) {
     return true;
 }
 
+uint32_t pulse_memory_pressure(void) {
+    // XNU exposes the current system-wide dispatch memory-pressure level.
+    uint32_t level = 0;
+    size_t size = sizeof(level);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, NULL, 0) != 0 ||
+        size != sizeof(level)) return 0;
+    return level;
+}
+
 bool pulse_cpu(uint32_t ticks[4]) {
     host_cpu_load_info_data_t cpu;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
