@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const INTERVAL: Duration = Duration::from_secs(2);
+pub const SYSTEM_INTERVAL: Duration = Duration::from_secs(2);
 pub const TEMPERATURE_INTERVAL: Duration = Duration::from_secs(5);
 const HISTORY: usize = 24;
 
@@ -147,7 +147,7 @@ impl Sampler {
     pub fn sample(&mut self) -> Reading {
         let now = Instant::now();
         let elapsed = self.last_at.replace(now).map(|last| now.duration_since(last))
-            .filter(|d| !d.is_zero() && *d <= INTERVAL * 5);
+            .filter(|d| !d.is_zero() && *d <= SYSTEM_INTERVAL * 5);
         let cpu_ticks = read_cpu();
         let interfaces = read_interfaces();
         let cpu = elapsed.and(self.last_cpu.zip(cpu_ticks))
@@ -186,8 +186,9 @@ mod tests {
         let before = Interfaces::from([("en0".into(), (500, 30)), ("en1".into(), (900, 500))]);
         let after = Interfaces::from([("en0".into(), (1500, 230)), ("en1".into(), (10, 20)),
             ("en2".into(), (5_000_000, 4_000_000))]);
-        assert_eq!(network_rates(&before, &after, INTERVAL), Some(Rates { down: 500.0, up: 100.0 }));
-        assert_eq!(network_rates(&Interfaces::new(), &after, INTERVAL), None);
-        assert_eq!(network_rates(&before, &Interfaces::new(), INTERVAL), Some(Rates::default()));
+        let elapsed = Duration::from_secs(5);
+        assert_eq!(network_rates(&before, &after, elapsed), Some(Rates { down: 200.0, up: 40.0 }));
+        assert_eq!(network_rates(&Interfaces::new(), &after, elapsed), None);
+        assert_eq!(network_rates(&before, &Interfaces::new(), elapsed), Some(Rates::default()));
     }
 }

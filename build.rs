@@ -13,7 +13,7 @@ fn main() {
         arch => panic!("unsupported Mac architecture: {arch}"),
     };
     let mut objects = Vec::new();
-    for source in ["native/counters.c", "native/temperature.c", "native/menu.m"] {
+    for source in ["native/counters.c", "native/processes.c", "native/temperature.c", "native/menu.m"] {
         let object = out.join(Path::new(source).file_name().unwrap()).with_extension("o");
         let mut cc = Command::new("xcrun");
         cc.args(["clang", "-arch", arch, "-mmacosx-version-min=11.0", "-Wall", "-Wextra", "-O2"]);
