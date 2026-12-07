@@ -47,7 +47,7 @@ Run this command from the repository folder on an Apple Silicon Mac with the bui
 ./build-dmg.sh
 ```
 
-The script builds the Apple Silicon executable from the current source, packages it in a separate, locally signed app bundle, and includes the MIT license. You can leave PulseBar running while you package it. The script verifies the compressed image before replacing the previous DMG for the same version and architecture. For version 0.1.1, the output is `dist/PulseBar-0.1.1-arm64.dmg`.
+The script builds the Apple Silicon executable from the current source, packages it in a separate, locally signed app bundle, and includes the MIT license. You can leave PulseBar running while you package it. The script verifies the compressed image before replacing the previous DMG for the same version and architecture. For version 0.1.2, the output is `dist/PulseBar-0.1.2-arm64.dmg`.
 
 To install on another M-series Mac, open the DMG, drag **PulseBar** onto **Applications**, eject the image, and open PulseBar from Applications. Only the build Mac needs Rust or Xcode Command Line Tools. This local test build is ad-hoc signed and unnotarized. If macOS blocks the first launch of your trusted copy, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
 
