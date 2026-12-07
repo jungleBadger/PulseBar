@@ -15,10 +15,11 @@ export CARGO_HOME="${CARGO_HOME:-$PWD/target/cargo-home}"
 export CARGO_TARGET_DIR="$PWD/target"
 export MACOSX_DEPLOYMENT_TARGET=11.0
 cargo build --offline --locked --release
-app="$PWD/dist/PulseBar.app"
-mkdir -p "$app/Contents/MacOS"
+app="${1:-$PWD/dist}/PulseBar.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp macos/Info.plist "$app/Contents/Info.plist"
 install -m 755 target/release/pulsebar "$app/Contents/MacOS/pulsebar"
+install -m 644 LICENSE "$app/Contents/Resources/LICENSE"
 codesign --force --sign - --options runtime --entitlements macos/PulseBar.entitlements "$app"
 codesign --verify --strict "$app"
 echo "$app"

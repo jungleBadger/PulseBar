@@ -31,6 +31,18 @@ The script builds offline, signs the app locally, and writes it to `dist/PulseBa
 
 For a single reading, use `--sample`. CPU usage and network rates need two observations, so the first reading takes two seconds.
 
+## Build a DMG
+
+Run this command from the repository folder on an Apple Silicon Mac with the build tools above.
+
+```sh
+./build-dmg.sh
+```
+
+The script builds the current source into a separate, locally signed app bundle and includes the MIT license. You can leave PulseBar running while you package it. The script verifies the compressed image before replacing the previous DMG for the same version and architecture. For version 0.1.0 on Apple Silicon, the output is `dist/PulseBar-0.1.0-arm64.dmg`.
+
+To install on another M-series Mac, open the DMG, drag **PulseBar** onto **Applications**, eject the image, and open PulseBar from Applications. Only the build Mac needs Rust or Xcode Command Line Tools. This local test build is ad-hoc signed and unnotarized. If macOS blocks the first launch of your trusted copy, follow [Apple’s instructions for opening an app from an unidentified developer](https://support.apple.com/en-us/102445).
+
 ## What the numbers mean
 
 - **CPU** is the share of CPU time spent on work across all cores. Each bar represents one sample, with the newest on the right. A full graph covers about 48 seconds.
