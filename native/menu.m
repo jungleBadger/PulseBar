@@ -123,7 +123,7 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
         self.totalRow = [self addItemWithTitle:self.title action:nil keyEquivalent:@""];
         if (!cpu) self.pressureRow = [self addItemWithTitle:@"Memory pressure" action:nil keyEquivalent:@""];
         [self addItem:NSMenuItem.separatorItem];
-        self.rankingTitle = cpu ? @"Top 10 CPU · your processes" : @"Top 10 resident memory · your processes";
+        self.rankingTitle = cpu ? @"Your top 10 CPU · 100% = one core" : @"Top 10 resident memory · your processes";
         self.headingRow = [self addItemWithTitle:self.rankingTitle action:nil keyEquivalent:@""];
         setMenuHeading(self.headingRow, self.rankingTitle, @"Sampling…");
         self.rankRows = [NSMutableArray new];
@@ -149,8 +149,12 @@ static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) 
     if (failed) {
         setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText
             ? [@"Refresh unavailable · " stringByAppendingString:self.lastSampleText] : @"Process data unavailable");
+    } else if (!titles) {
+        NSString *status = @"Measuring next interval…";
+        if (self.lastSampleText) status = [NSString stringWithFormat:@"%@ · %@", status, self.lastSampleText];
+        setMenuHeading(self.headingRow, self.rankingTitle, status);
     } else {
-        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText ?: @"Sampling…");
+        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText);
     }
 }
 @end
@@ -294,7 +298,7 @@ void pulse_update(const char *memory, double memory_fraction, const char *pressu
     PulseMenu *view = (PulseMenu *)NSApp.delegate;
     NSMutableArray *samples = [NSMutableArray arrayWithCapacity:history_count];
     for (uintptr_t i = 0; i < history_count; i++) [samples addObject:@(history[i])];
-    view.cpuMenu.totalRow.title = [@"CPU    " stringByAppendingString:@(cpu)];
+    view.cpuMenu.totalRow.title = [@"CPU (all cores)    " stringByAppendingString:@(cpu)];
     view.cpuItem.button.image = cpuImage(samples);
     describeButton(view.cpuItem, view.cpuMenu.totalRow.title);
     view.memoryMenu.totalRow.title = [@"Memory    " stringByAppendingString:@(memory)];

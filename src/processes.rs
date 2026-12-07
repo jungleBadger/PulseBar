@@ -5,7 +5,7 @@ use std::{
 };
 
 struct Process {
-    name: String,
+    name: Vec<u8>,
     start_us: u64,
     resident_bytes: u64,
     cpu_ticks: u64,
@@ -28,14 +28,16 @@ type Visitor = extern "C" fn(*mut c_void, i32, u64, *const c_char, u64, u64, u64
 
 unsafe extern "C" {
     fn pulse_processes(context: *mut c_void, visit: Visitor) -> bool;
+    fn pulse_process_long_name(pid: i32, start_us: u64, short_name: *const u8, short_len: usize,
+        out: *mut u8, capacity: usize) -> usize;
 }
 
 extern "C" fn collect(context: *mut c_void, pid: i32, start_us: u64, name: *const c_char,
                       resident_bytes: u64, cpu_ticks: u64, sampled_at: u64) {
     // The native reader visits synchronously with a NUL-terminated process name.
     let snapshot = unsafe { &mut *context.cast::<Snapshot>() };
-    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-    let name = name.replace(char::is_control, " ");
+    // Keep the bytes until display. The kernel can truncate a name mid-character.
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes().to_vec();
     snapshot.insert(pid, Process { name, start_us, resident_bytes, cpu_ticks, sampled_at });
 }
 
@@ -43,7 +45,13 @@ pub const PROCESS_INTERVAL: Duration = Duration::from_secs(5);
 const LIMIT: usize = 10;
 
 fn row(pid: i32, process: &Process, value: String) -> String {
-    let name = if process.name.trim().is_empty() { "Process" } else { &process.name };
+    let mut full = [0u8; 1024];
+    // The native reader writes at most full.len() bytes and only returns a longer matching basename.
+    let len = unsafe { pulse_process_long_name(pid, process.start_us, process.name.as_ptr(),
+        process.name.len(), full.as_mut_ptr(), full.len()) };
+    let bytes = if len == 0 { &process.name[..] } else { &full[..len] };
+    let name = String::from_utf8_lossy(bytes).replace(char::is_control, " ");
+    let name = if name.trim().is_empty() { "Process" } else { &name };
     format!("{name} ({pid})    {value}")
 }
 
@@ -71,16 +79,18 @@ fn top_memory(current: &Snapshot, total_memory_bytes: Option<u64>) -> Vec<String
     memory
 }
 
-fn top_cpu(current: &Snapshot, previous: &Snapshot) -> Vec<String> {
-    let mut by_cpu: Vec<_> = current.iter().filter_map(|(&pid, p)| {
+fn top_cpu(current: &Snapshot, previous: &Snapshot) -> Option<Vec<String>> {
+    let mut comparable = current.iter().filter_map(|(&pid, p)| {
         let percent = p.cpu_percent(previous.get(&pid)?)?;
-        (percent > 0.0).then_some((pid, p, percent))
-    }).collect();
+        Some((pid, p, percent))
+    }).peekable();
+    comparable.peek()?; // Without a valid pair, keep the last completed ranking.
+    let mut by_cpu: Vec<_> = comparable.filter(|&(_, _, percent)| percent > 0.0).collect();
+    if by_cpu.is_empty() { return Some(vec!["No measurable CPU activity".into()]); }
     by_cpu.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-    if by_cpu.is_empty() { return vec!["No measurable CPU activity".into()]; }
-    by_cpu.into_iter().take(LIMIT).map(|(pid, p, percent)| {
+    Some(by_cpu.into_iter().take(LIMIT).map(|(pid, p, percent)| {
         row(pid, p, format!("{percent:.1}%"))
-    }).collect()
+    }).collect())
 }
 
 #[derive(Default)]
@@ -105,7 +115,7 @@ impl ProcessSampler {
         // Allow run-loop jitter, but never report a long closed interval as current CPU.
         let limit = PROCESS_INTERVAL + Duration::from_secs(1);
         let rows = self.previous.as_ref().filter(|(at, _)| now.duration_since(*at) <= limit)
-            .map(|(_, before)| top_cpu(&current, before));
+            .and_then(|(_, before)| top_cpu(&current, before));
         self.previous = Some((now, current));
         rows
     }
@@ -116,7 +126,7 @@ mod tests {
     use super::*;
 
     fn sample(pid: i32, ticks: u64, when: u64) -> Process {
-        Process { name: format!("P{pid}"), start_us: pid as u64, resident_bytes: (pid as u64) << 20,
+        Process { name: format!("P{pid}").into_bytes(), start_us: pid as u64, resident_bytes: (pid as u64) << 20,
                   cpu_ticks: ticks, sampled_at: when }
     }
 
@@ -129,7 +139,7 @@ mod tests {
         assert_eq!(memory[9], "P3 (3)    3.0 MiB (3.0% of RAM)");
 
         let after = (1..=12).map(|p| (p, sample(p, 20 + (13 - p) as u64 * 10, 150))).collect();
-        let cpu = top_cpu(&after, &before);
+        let cpu = top_cpu(&after, &before).unwrap();
         assert_eq!(cpu.len(), 10);
         assert_eq!(cpu[0], "P1 (1)    240.0%");
         assert_eq!(cpu[9], "P10 (10)    60.0%");
@@ -154,6 +164,26 @@ mod tests {
         assert_eq!(sample(2, 100, 150).cpu_percent(&old), None);
         assert_eq!(sample(1, 49, 150).cpu_percent(&old), None);
         assert_eq!(sample(1, 100, 100).cpu_percent(&old), None);
+    }
+
+    #[test]
+    fn unavailable_long_name_keeps_a_displayable_kernel_name() {
+        let mut process = sample(1, 0, 0);
+        process.name = b"abcdefghijklmnopqrstuvwxyz1234\xc3".to_vec();
+        assert_eq!(row(-1, &process, "2%".into()), "abcdefghijklmnopqrstuvwxyz1234� (-1)    2%");
+        process.name = b"Helper\nProcess".to_vec();
+        assert_eq!(row(-1, &process, "2%".into()), "Helper Process (-1)    2%");
+    }
+
+    #[test]
+    fn cpu_needs_comparable_processes_before_reporting_idle() {
+        let before = Snapshot::from([(1, sample(1, 100, 100))]);
+        assert_eq!(top_cpu(&Snapshot::new(), &before), None);
+        assert_eq!(top_cpu(&Snapshot::from([(2, sample(2, 100, 200))]), &before), None);
+        assert_eq!(top_cpu(&Snapshot::from([(1, sample(2, 100, 200))]), &before), None);
+        assert_eq!(top_cpu(&Snapshot::from([(1, sample(1, 90, 200))]), &before), None);
+        let idle = Snapshot::from([(1, sample(1, 100, 200)), (2, sample(2, 88, 200))]);
+        assert_eq!(top_cpu(&idle, &before).unwrap(), ["No measurable CPU activity"]);
     }
 
     #[test]

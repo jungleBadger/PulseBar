@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -20,6 +21,9 @@ bool pulse_network(void *context, PulseInterface visit);
 typedef void (*PulseProcess)(void *context, int32_t pid, uint64_t start_us, const char *name,
                              uint64_t resident_bytes, uint64_t cpu_ticks, uint64_t sampled_at);
 bool pulse_processes(void *context, PulseProcess visit);
+// Copies a longer matching executable basename for a ranked row. Zero means use the sampled name.
+size_t pulse_process_long_name(int32_t pid, uint64_t start_us, const uint8_t *short_name,
+                               size_t short_len, uint8_t *out, size_t capacity);
 
 // Strings passed to the view are formatted by Rust and copied during this call.
 void pulse_update(const char *memory, double memory_fraction, const char *pressure, const char *cpu,
