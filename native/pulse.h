@@ -22,7 +22,7 @@ bool pulse_processes(void *context, PulseProcess visit);
 // Strings passed to the view are formatted by Rust and copied during this call.
 void pulse_update(const char *memory, double memory_fraction, const char *cpu,
                   const double *history, uintptr_t history_count,
-                  const char *upload, const char *download, const char *interfaces);
+                  const char *upload, const char *download, const char *interfaces, bool has_network_rates);
 // A null list preserves the cached ranking during CPU warmup or a failed read.
 void pulse_update_process_list(const char *const *titles, uintptr_t count, bool failed);
 typedef void (*PulseProcessRefresh)(void *context, bool cpu);

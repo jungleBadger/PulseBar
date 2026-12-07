@@ -6,7 +6,7 @@ A personal macOS monitor with three separate menu bar widgets. Command-drag each
 | --- | --- | --- |
 | CPU graph | Overall CPU usage every 2 seconds | Overall usage and your top 10 processes by CPU |
 | Memory gauge | Memory usage every 2 seconds | Used and total memory, plus your top 10 processes by resident memory |
-| Temperature and network | CPU die temperature every 5 seconds, upload and download rates every 2 seconds | Exact temperature, transfer rates, and the network interfaces being counted |
+| Temperature and network | CPU die temperature every 5 seconds, upload and download rates every 2 seconds | Exact temperature, transfer rates, and counted interfaces. Each section heading shows the time of its last successful reading. |
 
 Menu bar readings update even with all menus closed. Only the open top-10 list refreshes, at most once every 5 seconds across both widgets. Reopening either list shows its cached ranking, with the last sample time in the heading. You can quit PulseBar from any widget.
 

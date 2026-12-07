@@ -87,6 +87,23 @@ static void describeButton(NSStatusItem *item, NSString *details) {
     [item.button setAccessibilityValue:details];
 }
 
+static NSString *sampleTime(void) {
+    return [NSDateFormatter localizedStringFromDate:NSDate.date
+        dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterMediumStyle];
+}
+
+static void setMenuHeading(NSMenuItem *item, NSString *title, NSString *status) {
+    NSMutableAttributedString *heading = [[NSMutableAttributedString alloc] initWithString:title
+        attributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:NSFont.systemFontSize]}];
+    if (status) {
+        [heading appendAttributedString:[[NSAttributedString alloc] initWithString:[@"    " stringByAppendingString:status]
+            attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:NSFont.smallSystemFontSize],
+                         NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
+    }
+    item.title = heading.string;
+    item.attributedTitle = heading;
+}
+
 @interface PulseProcessMenu : NSMenu
 @property(nonatomic, strong) NSMenuItem *totalRow;
 @property(nonatomic, strong) NSMenuItem *headingRow;
@@ -106,21 +123,11 @@ static void describeButton(NSStatusItem *item, NSString *details) {
         [self addItem:NSMenuItem.separatorItem];
         self.rankingTitle = cpu ? @"Top 10 CPU · your processes" : @"Top 10 resident memory · your processes";
         self.headingRow = [self addItemWithTitle:self.rankingTitle action:nil keyEquivalent:@""];
-        [self updateHeading:@"Sampling…"];
+        setMenuHeading(self.headingRow, self.rankingTitle, @"Sampling…");
         self.rankRows = [NSMutableArray new];
         addQuit(self);
     }
     return self;
-}
-
-- (void)updateHeading:(NSString *)status {
-    NSMutableAttributedString *heading = [[NSMutableAttributedString alloc] initWithString:self.rankingTitle
-        attributes:@{NSFontAttributeName:[NSFont boldSystemFontOfSize:NSFont.systemFontSize]}];
-    [heading appendAttributedString:[[NSAttributedString alloc] initWithString:[@"    " stringByAppendingString:status]
-        attributes:@{NSFontAttributeName:[NSFont systemFontOfSize:NSFont.smallSystemFontSize],
-                     NSForegroundColorAttributeName:NSColor.secondaryLabelColor}]];
-    self.headingRow.title = heading.string;
-    self.headingRow.attributedTitle = heading;
 }
 
 - (void)updateTitles:(const char *const *)titles count:(NSUInteger)count failed:(BOOL)failed {
@@ -135,15 +142,13 @@ static void describeButton(NSStatusItem *item, NSString *details) {
             if (i < count) row.title = @(titles[i]);
             row.hidden = i >= count;
         }
-        NSString *when = [NSDateFormatter localizedStringFromDate:NSDate.date
-            dateStyle:NSDateFormatterShortStyle timeStyle:NSDateFormatterMediumStyle];
-        self.lastSampleText = [@"Last sampled " stringByAppendingString:when];
+        self.lastSampleText = [@"Last sampled " stringByAppendingString:sampleTime()];
     }
     if (failed) {
-        [self updateHeading:self.lastSampleText
-            ? [@"Refresh unavailable · " stringByAppendingString:self.lastSampleText] : @"Process data unavailable"];
+        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText
+            ? [@"Refresh unavailable · " stringByAppendingString:self.lastSampleText] : @"Process data unavailable");
     } else {
-        [self updateHeading:self.lastSampleText ?: @"Sampling…"];
+        setMenuHeading(self.headingRow, self.rankingTitle, self.lastSampleText ?: @"Sampling…");
     }
 }
 @end
@@ -158,6 +163,8 @@ static void describeButton(NSStatusItem *item, NSString *details) {
 @property(nonatomic, strong) PulseProcessMenu *cpuMenu;
 @property(nonatomic, strong) PulseProcessMenu *memoryMenu;
 @property(nonatomic, strong) PulseProcessMenu *activeProcessMenu;
+@property(nonatomic, strong) NSMenuItem *temperatureHeading;
+@property(nonatomic, strong) NSMenuItem *networkHeading;
 @property(nonatomic, strong) NSMenuItem *networkTemperatureRow;
 @property(nonatomic, strong) NSMenuItem *uploadRow;
 @property(nonatomic, strong) NSMenuItem *downloadRow;
@@ -180,8 +187,12 @@ static void describeButton(NSStatusItem *item, NSString *details) {
     (void)notification;
     NSMenu *network = [[NSMenu alloc] initWithTitle:@"Temperature and network"];
     network.autoenablesItems = NO;
+    self.temperatureHeading = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    setMenuHeading(self.temperatureHeading, @"Temperature", nil);
     self.networkTemperatureRow = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
     [network addItem:NSMenuItem.separatorItem];
+    self.networkHeading = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
+    setMenuHeading(self.networkHeading, @"Network", nil);
     self.uploadRow = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
     self.downloadRow = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
     self.interfacesRow = [network addItemWithTitle:@"" action:nil keyEquivalent:@""];
@@ -249,6 +260,7 @@ static void describeButton(NSStatusItem *item, NSString *details) {
     if (isfinite(celsius)) {
         self.temperatureText = [NSString stringWithFormat:@"%.0f°C", celsius];
         detail = [NSString stringWithFormat:@"CPU die max    %.1f °C", celsius];
+        setMenuHeading(self.temperatureHeading, @"Temperature", [@"Last updated " stringByAppendingString:sampleTime()]);
     }
     self.networkTemperatureRow.title = detail;
     [self updateNetworkButton];
@@ -276,7 +288,7 @@ void pulse_update_process_list(const char *const *titles, uintptr_t count, bool 
 
 void pulse_update(const char *memory, double memory_fraction, const char *cpu,
                   const double *history, uintptr_t history_count,
-                  const char *upload, const char *download, const char *interfaces) {
+                  const char *upload, const char *download, const char *interfaces, bool has_network_rates) {
     PulseMenu *view = (PulseMenu *)NSApp.delegate;
     NSMutableArray *samples = [NSMutableArray arrayWithCapacity:history_count];
     for (uintptr_t i = 0; i < history_count; i++) [samples addObject:@(history[i])];
@@ -291,6 +303,9 @@ void pulse_update(const char *memory, double memory_fraction, const char *cpu,
     view.uploadRow.title = [@"Upload    " stringByAppendingString:view.upload];
     view.downloadRow.title = [@"Download    " stringByAppendingString:view.download];
     view.interfacesRow.title = [@"Interfaces    " stringByAppendingString:@(interfaces)];
+    if (has_network_rates) {
+        setMenuHeading(view.networkHeading, @"Network", [@"Last updated " stringByAppendingString:sampleTime()]);
+    }
     [view updateNetworkButton];
 }
 

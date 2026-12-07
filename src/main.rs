@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn pulse_update_process_list(titles: *const *const c_char, count: usize, failed: bool);
     fn pulse_update(memory: *const c_char, memory_fraction: f64, cpu: *const c_char,
         history: *const f64, history_count: usize, upload: *const c_char,
-        download: *const c_char, interfaces: *const c_char);
+        download: *const c_char, interfaces: *const c_char, has_network_rates: bool);
 }
 
 #[derive(Default)]
@@ -68,7 +68,7 @@ extern "C" fn refresh(context: *mut c_void, reset: bool) {
         .map(|s| CString::new(s).expect("display text is NUL-free"));
     let history: Vec<_> = sampler.history.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
     unsafe { pulse_update(memory.as_ptr(), fraction, cpu.as_ptr(),
-        history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr()); }
+        history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr(), reading.rates.is_some()); }
 }
 
 fn terminal(watch: bool) -> ExitCode {
