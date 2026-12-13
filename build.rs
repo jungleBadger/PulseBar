@@ -13,7 +13,8 @@ fn main() {
         arch => panic!("unsupported Mac architecture: {arch}"),
     };
     let mut objects = Vec::new();
-    for source in ["native/counters.c", "native/processes.c", "native/temperature.c", "native/menu.m"] {
+    for source in ["native/counters.c", "native/processes.c", "native/temperature.c", "native/menu.m",
+                   "native/performance.m"] {
         let object = out.join(Path::new(source).file_name().unwrap()).with_extension("o");
         let mut cc = Command::new("xcrun");
         cc.args(["clang", "-arch", arch, "-mmacosx-version-min=11.0", "-Wall", "-Wextra", "-O2"]);
@@ -26,6 +27,7 @@ fn main() {
     }
     run(Command::new("xcrun").args(["ar", "rcs"]).arg(out.join("libpulse_native.a")).args(objects));
     println!("cargo:rerun-if-changed=native/pulse.h");
+    println!("cargo:rerun-if-changed=native/performance.h");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=pulse_native");
     println!("cargo:rustc-link-lib=framework=AppKit");

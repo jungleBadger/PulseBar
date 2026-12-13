@@ -8,24 +8,35 @@ struct Process {
     name: Vec<u8>,
     app: Option<Vec<u8>>,
     parent_pid: i32,
-    start_us: u64,
     resident_bytes: u64,
-    cpu_ticks: u64,
+    cpu: CpuCounters,
+}
+
+#[derive(Clone, Copy)]
+struct CpuCounters {
+    start_us: u64,
+    ticks: u64,
     sampled_at: u64,
 }
 
-impl Process {
-    fn cpu_percent(&self, previous: &Self) -> Option<f64> {
+impl CpuCounters {
+    fn percent_since(&self, previous: &Self) -> Option<f64> {
         if self.start_us != previous.start_us {
             return None; // The PID was reused.
         }
-        let work = self.cpu_ticks.checked_sub(previous.cpu_ticks)?;
+        let work = self.ticks.checked_sub(previous.ticks)?;
         let elapsed = self.sampled_at.checked_sub(previous.sampled_at)?;
         (elapsed > 0).then(|| 100.0 * work as f64 / elapsed as f64)
     }
 }
 
 type Snapshot = BTreeMap<i32, Process>;
+type CpuBaseline = BTreeMap<i32, CpuCounters>;
+
+fn baseline(snapshot: &Snapshot) -> CpuBaseline {
+    snapshot.iter().map(|(&pid, process)| (pid, process.cpu)).collect()
+}
+
 type Visitor = extern "C" fn(*mut c_void, i32, i32, u64, *const c_char, *const c_char, u64, u64, u64);
 
 unsafe extern "C" {
@@ -49,7 +60,7 @@ extern "C" fn collect(context: *mut c_void, pid: i32, parent_pid: i32, start_us:
     let (name, app) = executable_identity(unsafe { CStr::from_ptr(name) }.to_bytes(),
         unsafe { CStr::from_ptr(path) }.to_bytes());
     snapshot.insert(pid, Process { name: name.to_vec(), app: app.map(<[u8]>::to_vec), parent_pid,
-        start_us, resident_bytes, cpu_ticks, sampled_at });
+        resident_bytes, cpu: CpuCounters { start_us, ticks: cpu_ticks, sampled_at } });
 }
 
 pub const PROCESS_INTERVAL: Duration = Duration::from_secs(10);
@@ -84,7 +95,7 @@ fn group_for<'a>(pid: i32, process: &'a Process, snapshot: &'a Snapshot) -> Grou
         if let Some(app) = &ancestor.app { return Group::App(app); }
         if ancestor.parent_pid <= 1 { break; }
         let Some(parent) = snapshot.get(&ancestor.parent_pid) else { break; };
-        if parent.start_us > ancestor.start_us || std::ptr::eq(parent, ancestor) { break; }
+        if parent.cpu.start_us > ancestor.cpu.start_us || std::ptr::eq(parent, ancestor) { break; }
         ancestor = parent;
     }
     if process.name.is_empty() { Group::Unnamed(pid) } else { Group::Name(&process.name) }
@@ -154,9 +165,9 @@ fn top_memory(current: &Snapshot, total_memory_bytes: Option<u64>) -> Vec<RankRo
     if rows.is_empty() { vec![RankRow::single("No readable processes".into())] } else { rows }
 }
 
-fn top_cpu(current: &Snapshot, previous: &Snapshot) -> Option<Vec<RankRow>> {
+fn top_cpu(current: &Snapshot, previous: &CpuBaseline) -> Option<Vec<RankRow>> {
     let mut comparable = current.iter().filter_map(|(&pid, p)| {
-        Some((pid, p, p.cpu_percent(previous.get(&pid)?)?))
+        Some((pid, p, p.cpu.percent_since(previous.get(&pid)?)?))
     }).peekable();
     comparable.peek()?; // Without a valid pair, keep the last completed ranking.
     let rows = rank_groups(current, Metric::Cpu, comparable);
@@ -165,28 +176,36 @@ fn top_cpu(current: &Snapshot, previous: &Snapshot) -> Option<Vec<RankRow>> {
 
 #[derive(Default)]
 pub struct ProcessSampler {
-    previous: Option<(Instant, Snapshot)>,
+    previous: Option<(Instant, CpuBaseline)>,
 }
 
 impl ProcessSampler {
+    pub fn has_baseline(&self) -> bool {
+        self.previous.is_some()
+    }
+
     // Ok(None) means a fresh CPU interval has started. Keep displaying the last ranking.
     pub fn sample(&mut self, cpu: bool, total_memory_bytes: Option<u64>) -> Result<Option<Vec<RankRow>>, ()> {
         let mut current = Snapshot::new();
         let now = Instant::now();
         if !unsafe { pulse_processes((&raw mut current).cast(), collect) } {
-            if cpu { self.previous = None; }
+            self.previous = None;
             return Err(());
         }
-        if !cpu { return Ok(Some(top_memory(&current, total_memory_bytes))); }
-        Ok(self.cpu_interval(now, current))
+        let metric = if cpu { Metric::Cpu } else { Metric::Memory(total_memory_bytes) };
+        Ok(self.rank(now, &current, metric))
     }
 
-    fn cpu_interval(&mut self, now: Instant, current: Snapshot) -> Option<Vec<RankRow>> {
-        // Allow run-loop jitter, but never report a long closed interval as current CPU.
-        let limit = PROCESS_INTERVAL + Duration::from_secs(1);
-        let rows = self.previous.as_ref().filter(|(at, _)| now.duration_since(*at) <= limit)
-            .and_then(|(_, before)| top_cpu(&current, before));
-        self.previous = Some((now, current));
+    fn rank(&mut self, now: Instant, current: &Snapshot, metric: Metric) -> Option<Vec<RankRow>> {
+        let rows = match metric {
+            Metric::Memory(total) => Some(top_memory(current, total)),
+            // Allow run-loop jitter, but never report a long closed interval as current CPU.
+            Metric::Cpu => self.previous.as_ref()
+                .filter(|(at, _)| now.duration_since(*at) <= PROCESS_INTERVAL + Duration::from_secs(1))
+                .and_then(|(_, before)| top_cpu(current, before)),
+        };
+        // Both menus already read CPU counters. Retain only those, and rank just the open menu.
+        self.previous = (!current.is_empty()).then(|| (now, baseline(current)));
         rows
     }
 }
@@ -196,8 +215,9 @@ mod tests {
     use super::*;
 
     fn sample(pid: i32, ticks: u64, when: u64) -> Process {
-        Process { name: format!("P{pid}").into_bytes(), app: None, parent_pid: 1, start_us: pid as u64, resident_bytes: (pid as u64) << 20,
-                  cpu_ticks: ticks, sampled_at: when }
+        Process { name: format!("P{pid}").into_bytes(), app: None, parent_pid: 1,
+                  resident_bytes: (pid as u64) << 20,
+                  cpu: CpuCounters { start_us: pid as u64, ticks, sampled_at: when } }
     }
 
     #[test]
@@ -209,7 +229,7 @@ mod tests {
         assert_eq!(memory[9].title, "P3 (3)    3.0 MiB (3.0% of RAM)");
 
         let after = (1..=12).map(|p| (p, sample(p, 20 + (13 - p) as u64 * 10, 150))).collect();
-        let cpu = top_cpu(&after, &before).unwrap();
+        let cpu = top_cpu(&after, &baseline(&before)).unwrap();
         assert_eq!(cpu.len(), 10);
         assert_eq!(cpu[0].title, "P1 (1)    240.0%");
         assert_eq!(cpu[9].title, "P10 (10)    60.0%");
@@ -230,10 +250,10 @@ mod tests {
 
     #[test]
     fn reused_pids_and_invalid_intervals_have_no_cpu_rate() {
-        let old = sample(1, 50, 100);
-        assert_eq!(sample(2, 100, 150).cpu_percent(&old), None);
-        assert_eq!(sample(1, 49, 150).cpu_percent(&old), None);
-        assert_eq!(sample(1, 100, 100).cpu_percent(&old), None);
+        let old = sample(1, 50, 100).cpu;
+        assert_eq!(sample(2, 100, 150).cpu.percent_since(&old), None);
+        assert_eq!(sample(1, 49, 150).cpu.percent_since(&old), None);
+        assert_eq!(sample(1, 100, 100).cpu.percent_since(&old), None);
     }
 
     #[test]
@@ -256,7 +276,7 @@ mod tests {
         processes.get_mut(&12).unwrap().parent_pid = 11;
         processes.get_mut(&13).unwrap().app = Some(b"/Elsewhere/Browser.app".to_vec());
         processes.get_mut(&14).unwrap().parent_pid = 10;
-        processes.get_mut(&14).unwrap().start_us = 1; // Its supposed parent is a reused PID.
+        processes.get_mut(&14).unwrap().cpu.start_us = 1; // Its supposed parent is a reused PID.
         let rows = top_memory(&processes, Some(100 << 20));
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].title, "Browser · 3 processes    33.0 MiB (33.0% of RAM)");
@@ -273,13 +293,13 @@ mod tests {
                 p.name = b"Worker".to_vec();
                 p.resident_bytes = 3 << 20;
             }
-            p.cpu_ticks = if pid <= 10 { 3 * at } else { pid as u64 * at };
+            p.cpu.ticks = if pid <= 10 { 3 * at } else { pid as u64 * at };
             (pid, p)
         }).collect();
         let before = snapshot(1);
         let after = snapshot(2);
         let memory = top_memory(&after, Some(100 << 20));
-        let cpu = top_cpu(&after, &before).unwrap();
+        let cpu = top_cpu(&after, &baseline(&before)).unwrap();
         assert_eq!(memory.len(), 10);
         assert_eq!(cpu.len(), 10);
         assert_eq!(memory[0].title, "Worker · 10 processes    30.0 MiB (30.0% of RAM)");
@@ -290,7 +310,7 @@ mod tests {
 
     #[test]
     fn cpu_needs_comparable_processes_before_reporting_idle() {
-        let before = Snapshot::from([(1, sample(1, 100, 100))]);
+        let before = CpuBaseline::from([(1, sample(1, 100, 100).cpu)]);
         assert_eq!(top_cpu(&Snapshot::new(), &before), None);
         assert_eq!(top_cpu(&Snapshot::from([(2, sample(2, 100, 200))]), &before), None);
         assert_eq!(top_cpu(&Snapshot::from([(1, sample(2, 100, 200))]), &before), None);
@@ -304,12 +324,43 @@ mod tests {
         let mut sampler = ProcessSampler::default();
         let start = Instant::now();
         let snapshot = |n: u64| [(1, sample(1, n * 100, n * 100))].into_iter().collect();
-        assert!(sampler.cpu_interval(start, snapshot(1)).is_none());
+        assert!(sampler.rank(start, &snapshot(1), Metric::Cpu).is_none());
         let interval = PROCESS_INTERVAL;
-        assert_eq!(sampler.cpu_interval(start + interval, snapshot(2)).unwrap().len(), 1);
+        assert_eq!(sampler.rank(start + interval, &snapshot(2), Metric::Cpu).unwrap().len(), 1);
         let reopen = start + Duration::from_secs(60);
-        assert!(sampler.cpu_interval(reopen, snapshot(3)).is_none());
-        assert_eq!(sampler.cpu_interval(reopen + interval, snapshot(4)).unwrap(),
+        assert!(sampler.rank(reopen, &snapshot(3), Metric::Cpu).is_none());
+        assert_eq!(sampler.rank(reopen + interval, &snapshot(4), Metric::Cpu).unwrap(),
                    [RankRow::single("P1 (1)    100.0%".into())]);
+    }
+
+    #[test]
+    fn alternating_menus_use_the_most_recent_scan_for_cpu() {
+        let mut sampler = ProcessSampler::default();
+        let start = Instant::now();
+        let mut scan = |i, ticks, metric| {
+            let snapshot = Snapshot::from([(1, sample(1, ticks, u64::from(i) * 100))]);
+            sampler.rank(start + PROCESS_INTERVAL * i, &snapshot, metric)
+        };
+        assert!(scan(0, 0, Metric::Cpu).is_none());
+        assert_eq!(scan(1, 10, Metric::Memory(None)).unwrap()[0].title, "P1 (1)    1.0 MiB");
+        assert_eq!(scan(2, 35, Metric::Cpu).unwrap()[0].title, "P1 (1)    25.0%");
+        assert_eq!(scan(3, 45, Metric::Memory(None)).unwrap()[0].title, "P1 (1)    1.0 MiB");
+        assert_eq!(scan(4, 85, Metric::Cpu).unwrap()[0].title, "P1 (1)    40.0%");
+    }
+
+    #[test]
+    fn memory_can_start_a_cpu_interval_but_empty_or_old_scans_cannot() {
+        let mut sampler = ProcessSampler::default();
+        let start = Instant::now();
+        let first = Snapshot::from([(1, sample(1, 10, 100))]);
+        let second = Snapshot::from([(1, sample(1, 40, 200))]);
+        sampler.rank(start, &first, Metric::Memory(None));
+        assert!(sampler.has_baseline());
+        let cpu = sampler.rank(start + PROCESS_INTERVAL, &second, Metric::Cpu).unwrap();
+        assert_eq!(cpu[0].title, "P1 (1)    30.0%");
+        sampler.rank(start + PROCESS_INTERVAL * 2, &Snapshot::new(), Metric::Memory(None));
+        assert!(!sampler.has_baseline());
+        sampler.rank(start + PROCESS_INTERVAL * 3, &first, Metric::Memory(None));
+        assert!(sampler.rank(start + PROCESS_INTERVAL * 5, &second, Metric::Cpu).is_none());
     }
 }

@@ -10,10 +10,10 @@ unsafe extern "C" {
         processes: extern "C" fn(*mut c_void, bool), system_interval: f64,
         temperature_interval: f64, process_interval: f64);
     fn pulse_update_process_list(titles: *const *const c_char, detail_counts: *const usize,
-        group_count: usize, failed: bool);
+        group_count: usize, failed: bool, has_baseline: bool);
     fn pulse_update(memory: *const c_char, memory_fraction: f64, pressure: *const c_char, cpu: *const c_char,
         history: *const f64, history_count: usize, upload: *const c_char,
-        download: *const c_char, interfaces: *const c_char, has_network_rates: bool);
+        download: *const c_char, interfaces: *const c_char, upload_rate: f64, download_rate: f64);
 }
 
 #[derive(Default)]
@@ -26,15 +26,16 @@ struct AppState {
 extern "C" fn refresh_processes(context: *mut c_void, cpu: bool) {
     let state = unsafe { &mut *context.cast::<AppState>() };
     let reading = state.processes.sample(cpu, state.total_memory_bytes);
+    let has_baseline = state.processes.has_baseline();
     let Ok(Some(rows)) = reading else {
-        unsafe { pulse_update_process_list(std::ptr::null(), std::ptr::null(), 0, reading.is_err()); }
+        unsafe { pulse_update_process_list(std::ptr::null(), std::ptr::null(), 0, reading.is_err(), has_baseline); }
         return;
     };
     let detail_counts: Vec<_> = rows.iter().map(|row| row.details.len()).collect();
     let titles: Vec<_> = rows.into_iter().flat_map(|row| std::iter::once(row.title).chain(row.details))
         .map(|s| CString::new(s).expect("NUL-free process title")).collect();
     let pointers: Vec<_> = titles.iter().map(|s| s.as_ptr()).collect();
-    unsafe { pulse_update_process_list(pointers.as_ptr(), detail_counts.as_ptr(), detail_counts.len(), false); }
+    unsafe { pulse_update_process_list(pointers.as_ptr(), detail_counts.as_ptr(), detail_counts.len(), false, has_baseline); }
 }
 
 struct Labels {
@@ -74,8 +75,9 @@ extern "C" fn refresh(context: *mut c_void, reset: bool) {
         [labels.memory, labels.cpu, labels.up, labels.down, labels.interfaces]
         .map(|s| CString::new(s).expect("display text is NUL-free"));
     let history: Vec<_> = sampler.history.iter().map(|v| v.unwrap_or(f64::NAN)).collect();
+    let (up_rate, down_rate) = reading.rates.map(|r| (r.up, r.down)).unwrap_or((f64::NAN, f64::NAN));
     unsafe { pulse_update(memory.as_ptr(), fraction, pressure.as_ptr(), cpu.as_ptr(),
-        history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr(), reading.rates.is_some()); }
+        history.as_ptr(), history.len(), up.as_ptr(), down.as_ptr(), interfaces.as_ptr(), up_rate, down_rate); }
 }
 
 fn terminal(watch: bool) -> ExitCode {

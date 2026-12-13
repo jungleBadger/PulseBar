@@ -25,10 +25,11 @@ bool pulse_processes(void *context, PulseProcess visit);
 // Strings passed to the view are formatted by Rust and copied during this call.
 void pulse_update(const char *memory, double memory_fraction, const char *pressure, const char *cpu,
                   const double *history, uintptr_t history_count,
-                  const char *upload, const char *download, const char *interfaces, bool has_network_rates);
+                  const char *upload, const char *download, const char *interfaces,
+                  double upload_rate, double download_rate);
 // Each group title is followed by its detail titles. A null list keeps the last completed ranking.
 void pulse_update_process_list(const char *const *titles, const uintptr_t *detail_counts,
-                               uintptr_t group_count, bool failed);
+                               uintptr_t group_count, bool failed, bool has_baseline);
 typedef void (*PulseProcessRefresh)(void *context, bool cpu);
 void pulse_run(void *context, void (*refresh)(void *, bool), PulseProcessRefresh processes,
                double system_interval, double temperature_interval, double process_interval);
